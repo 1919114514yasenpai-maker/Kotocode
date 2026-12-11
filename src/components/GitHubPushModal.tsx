@@ -92,8 +92,7 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
   // Listen for OAuth popup postMessage completion
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       const data = event.data as { type?: string; sessionToken?: string } | null;

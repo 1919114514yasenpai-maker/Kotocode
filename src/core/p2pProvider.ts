@@ -4,6 +4,7 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
+import { MqttEncryptedSignalingClient } from './mqttSignaling';
 
 export type ConnectionState = 'offline' | 'signaling' | 'connected' | 'error';
 
@@ -95,6 +96,7 @@ export class YjsWebRTCProvider {
   public readonly localPeerId: string;
   private idb: IndexeddbPersistence | null = null;
   private ws: WebSocket | null = null;
+  private mqttClient: MqttEncryptedSignalingClient | null = null;
   private roomId: string | null = null;
   private roomPassword = '';
   private hasPassword = false;
@@ -217,8 +219,7 @@ export class YjsWebRTCProvider {
       this.roomId === cleanRoom &&
       this.roomPassword === password &&
       !this.passwordRequired &&
-      this.ws &&
-      this.ws.readyState <= WebSocket.OPEN
+      ((this.ws && this.ws.readyState <= WebSocket.OPEN) || this.mqttClient)
     ) {
       return;
     }
@@ -234,13 +235,141 @@ export class YjsWebRTCProvider {
     this.lastError = null;
     this.connectionState = 'signaling';
     this.emitStatus();
-    this.openSignalingSocket();
+    void this.openSignalingTransport();
   }
 
-  private openSignalingSocket(): void {
+  private async resolveSignalingTarget(): Promise<{ mode: 'ws'; url: string } | { mode: 'mqtt' }> {
+    const customWs = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_SIGNALING_URL?.trim();
+    if (customWs && /^wss?:\/\//i.test(customWs)) {
+      return { mode: 'ws', url: customWs };
+    }
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch('/api/health', { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = (await res.json()) as { wsSignal?: boolean };
+        if (data.wsSignal === true) {
+          const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          return { mode: 'ws', url: `${protocol}//${window.location.host}/ws-signal` };
+        }
+        return { mode: 'mqtt' };
+      }
+    } catch {
+      // Fallback to native WS check or MQTT if offline/serverless
+    }
+    if (typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app')) {
+      return { mode: 'mqtt' };
+    }
+    return { mode: 'mqtt' };
+  }
+
+  private async openSignalingTransport(): Promise<void> {
+    if (!this.roomId || typeof window === 'undefined' || this.manualDisconnected) return;
+    const target = await this.resolveSignalingTarget();
+    if (!this.roomId || this.manualDisconnected) return;
+
+    if (target.mode === 'ws') {
+      this.openSignalingSocket(target.url);
+    } else {
+      await this.openMqttSignaling();
+    }
+  }
+
+  private async openMqttSignaling(): Promise<void> {
+    if (!this.roomId || this.manualDisconnected) return;
+    this.mqttClient?.close(false);
+    const activeRoom = this.roomId;
+
+    const client = new MqttEncryptedSignalingClient(
+      activeRoom,
+      this.localPeerId,
+      this.localName,
+      this.localColor,
+      this.roomPassword,
+      {
+        onConnected: () => {
+          if (this.mqttClient !== client || this.manualDisconnected) return;
+          this.connectionState = 'connected';
+          this.passwordRequired = false;
+          this.passwordError = null;
+          this.passwordRejected = false;
+          this.lastError = null;
+          this.emitStatus();
+        },
+        onJoinError: (_code, message) => {
+          if (this.mqttClient !== client) return;
+          this.passwordRequired = true;
+          this.passwordRejected = true;
+          this.hasPassword = true;
+          this.passwordError = message;
+          this.lastError = message;
+          this.connectionState = 'error';
+          this.emitStatus();
+        },
+        onPeerPresence: async (p) => {
+          if (this.mqttClient !== client || this.manualDisconnected) return;
+          const alreadyKnown = this.peers.has(p.peerId);
+          const shouldInitiate = this.localPeerId < p.peerId;
+          await this.ensurePeerSession(p.peerId, p.name, p.color, shouldInitiate);
+          if (!alreadyKnown) {
+            this.sendInitialSyncViaRelay(p.peerId);
+          }
+        },
+        onPeerLeft: (peerId) => {
+          this.removePeer(peerId);
+        },
+        onSignal: async (from, name, color, payload) => {
+          if (this.mqttClient !== client || this.manualDisconnected) return;
+          await this.handleSignal(
+            from,
+            name,
+            color,
+            payload as {
+              kind: 'offer' | 'answer' | 'ice';
+              sdp?: RTCSessionDescriptionInit;
+              candidate?: RTCIceCandidateInit;
+            },
+          );
+        },
+        onYjsRelay: (from, payload) => {
+          if (this.mqttClient !== client || this.manualDisconnected) return;
+          const bytes = base64ToUint8(payload);
+          const session = this.peers.get(from);
+          this.handleIncomingYjsBytes(bytes, session, (reply) => {
+            this.sendRelayBytes(from, reply);
+          });
+        },
+        onError: (message) => {
+          if (this.mqttClient !== client) return;
+          this.lastError = message;
+          this.connectionState = 'error';
+          this.emitStatus();
+        },
+        onClose: () => {
+          if (this.mqttClient !== client) return;
+          this.mqttClient = null;
+          if (!this.manualDisconnected && this.roomId && !this.passwordRejected) {
+            this.connectionState = navigator.onLine ? 'signaling' : 'offline';
+            this.emitStatus();
+            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = setTimeout(() => {
+              if (!this.manualDisconnected && this.roomId && !this.passwordRejected) {
+                void this.openMqttSignaling();
+              }
+            }, 3000);
+          }
+        },
+      },
+    );
+
+    this.mqttClient = client;
+    await client.connect();
+  }
+
+  private openSignalingSocket(wsUrl: string): void {
     if (!this.roomId || typeof window === 'undefined') return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws-signal`;
 
     try {
       const ws = new WebSocket(wsUrl);
@@ -368,7 +497,7 @@ export class YjsWebRTCProvider {
           if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
           this.reconnectTimer = setTimeout(() => {
             if (!this.manualDisconnected && this.roomId && !this.passwordRejected) {
-              this.openSignalingSocket();
+              this.openSignalingSocket(wsUrl);
             }
           }, 3000);
         }
@@ -377,6 +506,14 @@ export class YjsWebRTCProvider {
       this.connectionState = 'error';
       this.lastError = 'WebSocketの初期化に失敗しました';
       this.emitStatus();
+    }
+  }
+
+  private sendSignalMessage(to: string, payload: unknown): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'signal', to, payload }));
+    } else if (this.mqttClient) {
+      void this.mqttClient.sendSignal(to, payload);
     }
   }
 
@@ -403,14 +540,8 @@ export class YjsWebRTCProvider {
     this.emitStatus();
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'signal',
-            to: peerId,
-            payload: { kind: 'ice', candidate: event.candidate.toJSON() },
-          }),
-        );
+      if (event.candidate) {
+        this.sendSignalMessage(peerId, { kind: 'ice', candidate: event.candidate.toJSON() });
       }
     };
 
@@ -431,15 +562,7 @@ export class YjsWebRTCProvider {
       this.bindDataChannel(session, dc);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'signal',
-            to: peerId,
-            payload: { kind: 'offer', sdp: pc.localDescription },
-          }),
-        );
-      }
+      this.sendSignalMessage(peerId, { kind: 'offer', sdp: pc.localDescription });
     }
 
     return session;
@@ -467,15 +590,7 @@ export class YjsWebRTCProvider {
       session.pendingIce = [];
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'signal',
-            to: from,
-            payload: { kind: 'answer', sdp: pc.localDescription },
-          }),
-        );
-      }
+      this.sendSignalMessage(from, { kind: 'answer', sdp: pc.localDescription });
     } else if (payload.kind === 'answer' && payload.sdp) {
       if (pc.signalingState === 'have-local-offer') {
         await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
@@ -577,14 +692,18 @@ export class YjsWebRTCProvider {
   }
 
   private sendRelayBytes(targetPeerId: string, data: Uint8Array): void {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-    this.ws.send(
-      JSON.stringify({
-        type: 'yjs-relay',
-        to: targetPeerId,
-        payload: uint8ToBase64(data),
-      }),
-    );
+    const b64 = uint8ToBase64(data);
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'yjs-relay',
+          to: targetPeerId,
+          payload: b64,
+        }),
+      );
+    } else if (this.mqttClient) {
+      void this.mqttClient.sendYjsRelay(targetPeerId, b64);
+    }
   }
 
   private sendRaw(dc: RTCDataChannel | null, data: Uint8Array): void {
@@ -667,6 +786,10 @@ export class YjsWebRTCProvider {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.mqttClient) {
+      this.mqttClient.close(true);
+      this.mqttClient = null;
     }
     if (this.ws) {
       try {
