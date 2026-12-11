@@ -5,18 +5,18 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/index"
+      "destination": "/api/index?__path=/api/$1"
     },
     {
       "source": "/auth/callback",
-      "destination": "/api/index"
+      "destination": "/api/index?__path=/auth/callback"
     },
     {
       "source": "/auth/callback/",
-      "destination": "/api/index"
+      "destination": "/api/index?__path=/auth/callback"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|auth/).*)",
       "destination": "/index.html"
     }
   ],

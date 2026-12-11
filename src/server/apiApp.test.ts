@@ -8,6 +8,7 @@ import {
   unsealSessionToken,
   verifyOAuthState,
 } from './apiApp.ts';
+import handler, { normalizeVercelReqUrl } from '../../api/index.ts';
 
 test('signOAuthState and verifyOAuthState validate valid states and reject tampered or expired ones', () => {
   const validState = signOAuthState(60_000);
@@ -78,3 +79,43 @@ test('createApiApp serves /api/health with runtime and wsSignal flags', async ()
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test('normalizeVercelReqUrl restores __path rewrites and rejects unsafe paths', () => {
+  assert.equal(
+    normalizeVercelReqUrl('/api/index?__path=/api/github/auth/url'),
+    '/api/github/auth/url',
+  );
+  assert.equal(
+    normalizeVercelReqUrl('/api/index?__path=/auth/callback&code=abc&state=xyz'),
+    '/auth/callback?code=abc&state=xyz',
+  );
+  assert.equal(
+    normalizeVercelReqUrl('/api/index?__path=//evil.com/steal'),
+    '/api/index?__path=//evil.com/steal',
+  );
+  assert.equal(
+    normalizeVercelReqUrl('/api/index?__path=/api/../secret'),
+    '/api/index?__path=/api/../secret',
+  );
+});
+
+test('Vercel handler serves /api/health via rewritten __path query', async () => {
+  const server = http.createServer((req, res) => {
+    handler(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/index?__path=/api/health`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { ok: boolean; runtime: string; wsSignal: boolean };
+    assert.equal(body.ok, true);
+    assert.equal(body.runtime, 'vercel');
+    assert.equal(body.wsSignal, false);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+

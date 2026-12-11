@@ -50,19 +50,53 @@ export interface GitHubOAuthStatus {
 
 const GITHUB_API = 'https://api.github.com';
 
+async function safeParseJsonResponse<T>(res: Response, fallbackError: string): Promise<T> {
+  const text = await res.text();
+  if (!text) {
+    if (!res.ok) {
+      throw new Error(`${fallbackError} (HTTP ${res.status})`);
+    }
+    return undefined as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    if (!res.ok) {
+      throw new Error(`${fallbackError} (HTTP ${res.status})`);
+    }
+    throw new Error(
+      `サーバーから予期しない応答が返されました (HTTP ${res.status})。Vercel の API 設定を確認してください。`,
+    );
+  }
+}
+
+function validateHeaderToken(token: string): string {
+  const trimmed = token.trim();
+  if (!trimmed || !/^[!-~]+$/.test(trimmed)) {
+    throw new Error('トークンの形式が正しくありません（半角英数字と記号のみ・改行や空白なしで入力してください）。');
+  }
+  return trimmed;
+}
+
 export async function fetchGitHubOAuthStatus(): Promise<GitHubOAuthStatus> {
   const res = await fetch('/api/github/auth/status');
   if (!res.ok) {
-    throw new Error('OAuth ステータスの取得に失敗しました');
+    throw new Error(`OAuth ステータスの取得に失敗しました (HTTP ${res.status})`);
   }
-  return (await res.json()) as GitHubOAuthStatus;
+  return safeParseJsonResponse<GitHubOAuthStatus>(
+    res,
+    'OAuth ステータスの取得に失敗しました',
+  );
 }
 
 export async function fetchGitHubOAuthUrl(): Promise<string> {
   const res = await fetch('/api/github/auth/url');
-  const body = (await res.json()) as { url?: string; error?: string };
-  if (!res.ok || !body.url) {
-    throw new Error(body.error || 'GitHub 認証URLの生成に失敗しました');
+  const body = await safeParseJsonResponse<{ url?: string; error?: string }>(
+    res,
+    'GitHub 認証URLの生成に失敗しました',
+  );
+  if (!res.ok || !body?.url) {
+    throw new Error(body?.error || `GitHub 認証URLの生成に失敗しました (HTTP ${res.status})`);
   }
   return body.url;
 }
@@ -135,11 +169,12 @@ async function proxyRequest<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
+  const cleanSession = validateHeaderToken(sessionToken);
   const res = await fetch(path, {
     ...init,
     headers: {
       Accept: 'application/json',
-      Authorization: `Bearer ${sessionToken}`,
+      Authorization: `Bearer ${cleanSession}`,
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers || {}),
     },
@@ -147,15 +182,15 @@ async function proxyRequest<T>(
   if (!res.ok) {
     let msg = `GitHub サーバーエラー (${res.status})`;
     try {
-      const errBody = (await res.json()) as { error?: string; message?: string };
-      if (errBody.error) msg = errBody.error;
-      else if (errBody.message) msg = errBody.message;
+      const errBody = await safeParseJsonResponse<{ error?: string; message?: string }>(res, msg);
+      if (errBody?.error) msg = errBody.error;
+      else if (errBody?.message) msg = errBody.message;
     } catch {
       // ignore
     }
     throw new Error(msg);
   }
-  return (await res.json()) as T;
+  return safeParseJsonResponse<T>(res, 'GitHub サーバー応答の解析に失敗しました');
 }
 
 async function ghRequest<T>(
@@ -163,11 +198,12 @@ async function ghRequest<T>(
   endpoint: string,
   init: RequestInit = {},
 ): Promise<T> {
+  const cleanToken = validateHeaderToken(token);
   const res = await fetch(`${GITHUB_API}${endpoint}`, {
     ...init,
     headers: {
       Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${cleanToken}`,
       'X-GitHub-Api-Version': '2022-11-28',
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers || {}),
@@ -177,8 +213,8 @@ async function ghRequest<T>(
   if (!res.ok) {
     let msg = `GitHub API エラー (${res.status})`;
     try {
-      const errBody = (await res.json()) as { message?: string };
-      if (errBody.message) {
+      const errBody = await safeParseJsonResponse<{ message?: string }>(res, msg);
+      if (errBody?.message) {
         msg = errBody.message;
       }
     } catch {
@@ -190,7 +226,7 @@ async function ghRequest<T>(
   if (res.status === 204) {
     return undefined as T;
   }
-  return (await res.json()) as T;
+  return safeParseJsonResponse<T>(res, 'GitHub API 応答の解析に失敗しました');
 }
 
 function toAuthObj(auth: GitHubAuth | string): GitHubAuth {

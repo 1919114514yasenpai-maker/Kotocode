@@ -80,7 +80,12 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
     if (!open) return;
     void fetchGitHubOAuthStatus()
       .then((s) => setOauthStatus(s))
-      .catch(() => {});
+      .catch((err) => {
+        setOauthStatus(null);
+        setErrorMsg((prev) =>
+          prev || (err instanceof Error ? err.message : 'OAuth 接続確認に失敗しました'),
+        );
+      });
   }, [open]);
 
   useEffect(() => {
@@ -136,6 +141,9 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
     setErrorMsg(null);
     try {
       const url = await fetchGitHubOAuthUrl();
+      if (!/^https:\/\/github\.com\/login\/oauth\/authorize\?/i.test(url)) {
+        throw new Error('GitHub 認証URLの形式が正しくありません。');
+      }
       const popup = window.open(url, 'kotocode_github_oauth', 'width=600,height=720');
       if (!popup) {
         setErrorMsg('ポップアップがブロックされました。ブラウザのポップアップ許可を有効にしてください。');

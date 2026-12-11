@@ -297,7 +297,13 @@ export class MqttEncryptedSignalingClient {
     }
 
     const url = PUBLIC_MQTT_WSS_BROKERS[index];
-    const ws = new WebSocket(url, 'mqtt');
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url, 'mqtt');
+    } catch {
+      void this.tryBroker(index + 1);
+      return;
+    }
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     this.rxBuffer = new Uint8Array(0);
